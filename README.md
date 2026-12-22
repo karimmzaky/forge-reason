@@ -50,7 +50,7 @@ Requires Python 3.9+ and [Ollama](https://ollama.com/download). Nothing else —
 no pip dependencies, no build step, no API key.
 
 ```bash
-git clone https://github.com/YOURNAME/forge.git
+git clone https://github.com/karimmzaky/forge-reason.git
 cd forge
 sh install.sh            # creates ~/.forge/venv, touches nothing global
 
