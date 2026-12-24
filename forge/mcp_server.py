@@ -76,6 +76,7 @@ class Server:
                     "FORGE_MEMORY", "~/.forge/memory.db"
                 ),
                 attempts=int(__import__("os").environ.get("FORGE_ATTEMPTS", "3")),
+                embed_model=__import__("os").environ.get("FORGE_EMBED", ""),
             )
         return self.engine
 

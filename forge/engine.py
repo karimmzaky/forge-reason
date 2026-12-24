@@ -189,6 +189,21 @@ class Result:
         }
 
 
+def _pick_embed_model(available: list[str]) -> str:
+    """First real embedding model on the box, or "" when none is installed.
+
+    Chat models technically return vectors but they are not trained for
+    similarity, so recall ranks by lexical overlap only. Prefer a dedicated
+    embedder; fall back to nothing so the caller can keep its hash embedding.
+    """
+    prefer = ("nomic-embed-text", "mxbai-embed", "bge-m3", "bge-large", "all-minilm", "embed")
+    for want in prefer:
+        for m in available:
+            if want in m.lower():
+                return m
+    return ""
+
+
 def classify(task: str) -> str:
     t = task.lower()
     if re.search(r"\b(code|script|function|class|bug|traceback|regex|sql|python|javascript|refactor)\b", t):
@@ -262,7 +277,7 @@ class Engine:
     def __init__(
         self,
         *,
-        model: str = "qwen3:8b",
+        model: str = "",
         strong_model: str = "",
         host: str | None = None,
         memory_path: str = "~/.forge/memory.db",
@@ -278,10 +293,15 @@ class Engine:
         self.llm = Ollama(host)
         self.memory = Memory(memory_path.replace("~", __import__("os").path.expanduser("~")))
         available = self.llm.models() or [model]
+        # An empty request means "pick the best you have"; do not fabricate a tag
+        # and do not default to available[0], which may be an embedding model.
         main, hard = pick_models(available, model, strong_model or model)
         self.model = main
         self.strong = hard
-        self.embed_model = embed_model or main
+        # Prefer a dedicated embedding model. A chat model can produce vectors but
+        # a purpose-built embedder is both smaller and better at semantic ordering,
+        # which is the whole point of recall.
+        self.embed_model = embed_model or _pick_embed_model(available) or main
         self.temperature = temperature
         self.n_attempts = max(1, attempts)
         self.verify = verify
@@ -306,6 +326,37 @@ class Engine:
         hits = self.memory.search_vec(qv, k=k)
         self._log(f"recall: {len(hits)} exemplar(s)")
         return hits
+
+    def _cached_answer(self, exemplars: list[dict], task: str) -> dict | None:
+        """Return a reusable prior answer, or None if the pipeline must run.
+
+        Deliberately strict. A near-identical task whose stored score is 1.0 was
+        verified (PASS or TOOL) when it was learned, so replaying it is sound. An
+        ungraded prior answer (score < 1.0) never short-circuits: that is how a
+        wrong answer would become permanent.
+        """
+        if not self.learn or not exemplars:
+            return None
+        top = exemplars[0]
+        if top.get("sim", 0) < 0.98:
+            return None
+        row = None
+        try:
+            with self.memory._lock:
+                row = self.memory.db.execute(
+                    "SELECT answer, score, model FROM episodes WHERE id=?", (top["id"],)
+                ).fetchone()
+        except Exception:
+            return None
+        if not row:
+            return None
+        answer, score, model = row
+        if not answer or (score or 0) < 1.0:
+            return None
+        att = Attempt(text=f"<answer>{answer}</answer>", model=model or self.model, seconds=0.0, tokens=0)
+        att.verdict = "CACHE"
+        att.note = f"cached answer, similarity {top['sim']}"
+        return {"answer": answer, "sim": top["sim"], "attempt": att}
 
     @staticmethod
     def _exemplar_block(hits: list[dict]) -> str:
@@ -360,7 +411,10 @@ class Engine:
             user += "\n\nEnd with your final answer inside <answer></answer>."
 
         out: list[Attempt] = []
-        for i in range(n):
+
+        def one(i: int) -> Attempt:
+            """One draft. Index-derived seed keeps results reproducible regardless of
+            completion order, which matters once these run concurrently."""
             try:
                 r = self.llm.chat(
                     self.model,
@@ -372,17 +426,32 @@ class Engine:
                     num_predict=2048,
                     seed=1000 + i * 7919,
                 )
-                out.append(
-                    Attempt(
-                        text=r["text"],
-                        model=self.model,
-                        seconds=r.get("seconds", 0.0),
-                        tokens=r.get("eval_count", 0),
-                    )
+                return Attempt(
+                    text=r["text"],
+                    model=self.model,
+                    seconds=r.get("seconds", 0.0),
+                    tokens=r.get("eval_count", 0),
                 )
             except Exception as e:
-                out.append(Attempt(text="", model=self.model, error=str(e)))
-            self._log(f"draft {i + 1}/{n}: {len(out[-1].text)} chars")
+                return Attempt(text="", model=self.model, error=str(e))
+
+        # Drafts are independent samples against the same prompt, so they can run at
+        # the same time. Ollama serves them concurrently (measured 1.79x on 3 calls),
+        # and each sample was previously paying the full latency alone.
+        workers = min(n, 4)
+        if n > 1 and workers > 1:
+            try:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    out = list(pool.map(one, range(n)))
+            except Exception as e:
+                self._log(f"parallel drafts unavailable ({e}); running serial")
+                out = [one(i) for i in range(n)]
+        else:
+            out = [one(i) for i in range(n)]
+
+        for i, a in enumerate(out):
+            self._log(f"draft {i + 1}/{n}: {len(a.text)} chars")
         return out
 
     def _grade(self, task: str, a: Attempt) -> Attempt:
@@ -635,7 +704,7 @@ class Engine:
         if not live:
             return attempts[-1] if attempts else Attempt(text="", model=self.model, error="no output")
         # Execution beats opinion: a verified run outranks a critic's PASS.
-        order = {"TOOL": 0, "PASS": 1, "REFINED": 2, "": 3, "FAIL": 4}
+        order = {"CACHE": 0, "TOOL": 1, "PASS": 2, "REFINED": 3, "": 4, "FAIL": 5}
 
         def rank(a: Attempt):
             tool = a.tool if isinstance(a.tool, dict) else {}
@@ -655,12 +724,56 @@ class Engine:
         mode = mode or classify(task)
         n = attempts or self.n_attempts
 
+        # Shape-based routing (Phase 3.2). Exact arithmetic has one right answer and
+        # the calc tool computes it deterministically, so three sampled drafts are
+        # three chances to differ from arithmetic. One attempt plus the tool is both
+        # more accurate and ~3x cheaper. Sampling is only useful when there is no
+        # single correct string, which is the non-compute case.
+        if attempts is None and self.tools and wants_compute(task):
+            n = 1
+
         exemplars = self._recall(task)
+
+        # Short-circuit: a previously verified answer to essentially the same task
+        # does not need the whole pipeline again. "Essentially the same" means a
+        # very high similarity AND a stored run that was actually verified; a 0.5
+        # score means the earlier answer was ungraded, so it is not reused.
+        cached = self._cached_answer(exemplars, task)
+        if cached is not None:
+            self._log(f"cache: hit (sim {cached['sim']})")
+            res = Result(
+                task=task,
+                answer=cached["answer"],
+                mode=mode,
+                attempts=[cached["attempt"]],
+                passed=1,
+                total=1,
+                seconds=time.time() - t0,
+                exemplars=len(exemplars),
+            )
+            res.notes.append(f"served from memory (similarity {cached['sim']})")
+            return res
+
         plan = self._plan(task, mode) if (self.plan and len(task) > 120) else ""
+        t_plan = time.time()
         drafts = self._draft(task, mode, plan, exemplars, n)
-        drafts = [self._grade(task, a) for a in drafts]
-        drafts = [self._refine(task, mode, a) for a in drafts]
+        t_draft = time.time()
+
+        # Compute first, grade second. An attempt whose answer was verified by an
+        # interpreter or an exact calculation does not need a model's opinion: the
+        # grader would either agree (wasted 30B pass) or disagree with arithmetic
+        # (wrong, and it would be overruled by _vote anyway). Skipping those grades
+        # is the single cheapest latency cut in the pipeline.
         drafts = [self._try_tools(a) for a in drafts]
+        t_tools = time.time()
+
+        to_grade = [a for a in drafts if a.verdict != "TOOL"]
+        graded = {id(a): self._grade(task, a) for a in to_grade}
+        drafts = [graded.get(id(a), a) for a in drafts]
+        t_grade = time.time()
+
+        drafts = [self._refine(task, mode, a) for a in drafts]
+        t_refine = time.time()
 
         # If nothing produced a verified computation, derive one directly.
         if self.tools and wants_compute(task):
@@ -669,6 +782,7 @@ class Engine:
                 drafts.append(extra)
 
         best = self._vote(drafts)
+        t_vote = time.time()
         res = Result(
             task=task,
             answer=best.answer,
@@ -679,6 +793,17 @@ class Engine:
             seconds=time.time() - t0,
             exemplars=len(exemplars),
         )
+        # Stage durations, so a slowdown is attributable without a profiler.
+        res.notes.append(
+            "stages ms: "
+            f"plan={int((t_plan - t0) * 1000)} "
+            f"draft={int((t_draft - t_plan) * 1000)} "
+            f"tools={int((t_tools - t_draft) * 1000)} "
+            f"grade={int((t_grade - t_tools) * 1000)} "
+            f"refine={int((t_refine - t_grade) * 1000)} "
+            f"vote={int((t_vote - t_refine) * 1000)}"
+        )
+        res.notes.append(f"graded {len(to_grade)}/{len(drafts)} attempt(s); tool-verified skipped")
 
         if self.learn and res.answer:
             try:

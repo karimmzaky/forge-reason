@@ -28,62 +28,10 @@ import time
 import urllib.error
 import urllib.request
 
-# Tasks are (label, prompt, python expression that produces the truth).
-# The expression is evaluated locally with math available, never by the model.
-TASKS = [
-    ("7-digit multiply", "Compute 4839201 x 7654 exactly. Give the full integer.",
-     "4839201 * 7654"),
-    ("factorial 25", "What is 25 factorial (25!)? Give the exact integer.",
-     "math.factorial(25)"),
-    ("integer sqrt", "What is the integer square root of 123456789012345? Give just the integer.",
-     "math.isqrt(123456789012345)"),
-    ("compound interest", "What is 1000 compounded at 7.5% annually for 12 years? Give the amount to two decimal places.",
-     "round(1000 * 1.075 ** 12, 2)"),
-    ("percent reduction", "What is 847392 reduced by 27.5%? Give the exact value to two decimal places.",
-     "round(847392 * (1 - 0.275), 2)"),
-    ("big division", "What is 987654321987 divided by 12345? Give the integer quotient.",
-     "987654321987 // 12345"),
-    ("modulo", "What is (123456789 x 987654321) mod 1000? Give the integer.",
-     "(123456789 * 987654321) % 1000"),
-    ("power of two", "What is 2 to the power 40? Give the exact integer.",
-     "2 ** 40"),
-]
-
-NUM_RE = re.compile(r"-?\d+(?:\.\d+)?")
-
-
-def truth_of(expr: str) -> str:
-    """Compute the correct answer locally. This is the only source of truth."""
-    # The expression is a fixed literal from TASKS above, never user input. The
-    # namespace is restricted so a future edit cannot silently reach builtins.
-    ns = {"math": math, "round": round, "abs": abs, "__builtins__": {}}
-    value = eval(expr, ns)  # noqa: S307 - fixed literals above
-    if isinstance(value, float) and value.is_integer():
-        return str(int(value))
-    return str(value)
-
-
-def last_number(text: str) -> str:
-    """The conclusion of an answer is its final number, not any earlier one."""
-    if not text:
-        return ""
-    found = NUM_RE.findall(text.replace(",", ""))
-    return found[-1] if found else ""
-
-
-def matches(answer: str, truth: str) -> bool:
-    """Numeric comparison with tolerance, so 614359.2 == 614359.20."""
-    got = last_number(answer)
-    if not got:
-        return False
-    try:
-        a, b = float(got), float(truth)
-    except ValueError:
-        return got.strip() == truth.strip()
-    if a == b:
-        return True
-    scale = max(abs(a), abs(b))
-    return abs(a - b) <= max(1e-9, scale * 1e-9)
+# Tasks and truth-checking live in forge/eval_set.py, which also backs the
+# `forge eval` CLI verb. Importing rather than copying keeps the standalone
+# benchmark and the shipped command from silently drifting apart.
+from forge.eval_set import NUM_RE, TASKS, last_number, matches, truth_of  # noqa: E402
 
 
 def post(url: str, payload: dict, timeout: int = 600) -> dict:

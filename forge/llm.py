@@ -61,6 +61,16 @@ class Ollama:
     def __init__(self, host: str | None = None, timeout: int = 900):
         self.host = (host or DEFAULT_HOST).rstrip("/")
         self.timeout = timeout
+        # Which embedding endpoint works on this daemon. Resolved lazily on the
+        # first call, then cached: some builds ship without the embeddings
+        # capability at all, and probing every call would waste a round trip per
+        # task. None = not yet determined; "none" = server refuses, use hash.
+        self._embed_endpoint: str | None = None
+        self._embed_error = ""
+        # Task text -> vector. The engine embeds the same task twice (once for
+        # recall, once when storing the episode), which is a pure waste.
+        self._embed_cache: dict[tuple[str, str], list[float]] = {}
+        self._embed_cache_max = 256
 
     # ---------------- transport ----------------
     def _req(self, path: str, payload: dict | None = None, method: str = "POST") -> dict:
@@ -151,30 +161,106 @@ class Ollama:
     def embed(self, model: str, text: str) -> list[float]:
         if MOCK:
             return _hash_embed(text)
-        try:
-            out = self._req("/api/embeddings", {"model": model, "prompt": text})
-            vec = out.get("embedding") or []
-            if vec:
-                return [float(x) for x in vec]
-        except LLMError:
-            pass
+
+        key = (model, text or "")
+        hit = self._embed_cache.get(key)
+        if hit is not None:
+            return hit
+
+        vec = self._embed_remote(model, text)
+        if vec:
+            if len(self._embed_cache) >= self._embed_cache_max:
+                # Cheap bounded cache: drop the oldest insertion, not LRU. Embedding
+                # is cheap relative to a 30B token, so perfect eviction is not worth
+                # the bookkeeping.
+                self._embed_cache.pop(next(iter(self._embed_cache)), None)
+            self._embed_cache[key] = vec
+            return vec
         return _hash_embed(text)
+
+    def _embed_remote(self, model: str, text: str) -> list[float]:
+        """Ask the daemon for a real embedding, discovering the right endpoint.
+
+        Two endpoints exist in the wild and they are not interchangeable:
+          /api/embed       - current, batched: {"model","input"} -> {"embeddings":[[..]]}
+          /api/embeddings  - legacy, single: {"model","prompt"} -> {"embedding":[..]}
+        Some builds (notably Ollama.app on macOS without the embeddings flag)
+        support neither and answer 404/501. Probe once, remember the verdict.
+        """
+        attempts = ["/api/embed", "/api/embeddings"]
+        if self._embed_endpoint == "none":
+            return []
+        if self._embed_endpoint:
+            attempts = [self._embed_endpoint]
+
+        for path in attempts:
+            try:
+                if path == "/api/embed":
+                    out = self._req(path, {"model": model, "input": text})
+                    vecs = out.get("embeddings") or []
+                    vec = vecs[0] if vecs else out.get("embedding") or []
+                else:
+                    out = self._req(path, {"model": model, "prompt": text})
+                    vec = out.get("embedding") or []
+                if vec:
+                    self._embed_endpoint = path
+                    return [float(x) for x in vec]
+            except (LLMError, KeyError, TypeError, ValueError) as exc:
+                self._embed_error = str(exc)[:200]
+                continue
+
+        # Every candidate failed. Mark it so later calls skip the round trip.
+        self._embed_endpoint = "none"
+        return []
+
+    def embed_status(self) -> dict:
+        """What embedding backend is actually in use. Used by `forge doctor`."""
+        return {
+            "endpoint": self._embed_endpoint or "unprobed",
+            "real": self._embed_endpoint in ("/api/embed", "/api/embeddings"),
+            "error": self._embed_error,
+        }
+
+
+def _is_embedder(name: str) -> bool:
+    """Embedding-only models produce vectors, not chat completions.
+
+    They must never be auto-selected as the reasoning model: nomic-embed-text
+    would be chosen as "smallest sensible default" and then every chat call
+    would fail. Kept in sync with _pick_embed_model's preference list.
+    """
+    n = name.lower()
+    return any(k in n for k in ("nomic-embed", "mxbai-embed", "bge-m3", "bge-large", "all-minilm", "embed"))
 
 
 def pick_models(available: list[str], want: str, strong: str) -> tuple[str, str]:
-    """Return (main, strong) that actually exist locally."""
+    """Return (main, strong) that actually exist locally.
 
-    def has(name: str) -> bool:
+    The returned names must be real tags from `available`. Returning the caller's
+    requested string because its base name matched ("qwen3:8b" vs an installed
+    "qwen3:32b") produces a model that looks configured and then 404s on every
+    request -- a silent outage that reads like a harness bug at the call site.
+    """
+
+    def resolve(name: str) -> str | None:
+        """Exact tag if present; otherwise the same base family, else None."""
+        if not name:
+            return None
+        if name in available:
+            return name
         base = name.split(":")[0]
-        return any(m == name or m.split(":")[0] == base for m in available)
+        same = [m for m in available if m.split(":")[0] == base]
+        if same:
+            return max(same, key=lambda m: _size_hint(m))
+        return None
 
-    main = want if has(want) else None
+    main = resolve(want)
     if main is None:
-        prefer = [m for m in available if re.search(r"qwen3|qwen2\.5|llama3|mistral|gemma", m)]
-        pool = prefer or available
+        prefer = [m for m in available if re.search(r"qwen3|qwen2\.5|llama3|mistral|gemma", m) and not _is_embedder(m)]
+        pool = prefer or [m for m in available if not _is_embedder(m)] or available
         main = max(pool, key=lambda m: _size_hint(m)) if pool else want
 
-    hard = strong if has(strong) else main
+    hard = resolve(strong) or main
     return main, hard
 
 

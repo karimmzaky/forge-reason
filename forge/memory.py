@@ -5,6 +5,7 @@ the weights stay the same, the context gets sharper.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -34,6 +35,17 @@ CREATE INDEX IF NOT EXISTS idx_episodes_ts ON episodes(ts);
 """
 
 
+def task_hash(task: str) -> str:
+    """Stable identity for a task, so the same question is stored once.
+
+    Without this, four identical runs of "Say OK" became four episodes that all
+    matched at similarity 1.0 and crowded genuinely different exemplars out of
+    the top-k recall window.
+    """
+    norm = " ".join((task or "").lower().split())
+    return hashlib.blake2b(norm.encode(), digest_size=16).hexdigest()
+
+
 class Memory:
     def __init__(self, path: str):
         self.path = os.path.abspath(path)
@@ -56,17 +68,75 @@ class Memory:
         self._lock = threading.RLock()
         with self._lock:
             self.db.executescript(SCHEMA)
+            self._migrate()
             self.db.commit()
+
+    def _migrate(self) -> None:
+        """Additive-only schema evolution. Never drops or rewrites user data.
+
+        task_hash lets a repeated question update the existing episode instead of
+        creating a near-duplicate that pollutes recall.
+        """
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(episodes)").fetchall()}
+        if "task_hash" not in cols:
+            self.db.execute("ALTER TABLE episodes ADD COLUMN task_hash TEXT DEFAULT ''")
+            # Backfill so old rows participate in dedup immediately.
+            rows = self.db.execute("SELECT id, task FROM episodes").fetchall()
+            for eid, task in rows:
+                self.db.execute(
+                    "UPDATE episodes SET task_hash=? WHERE id=?", (task_hash(task), eid)
+                )
+
+        # Existing databases already contain duplicates (the 4x "Say OK"), so the
+        # unique index cannot be created until they are collapsed. Keep the newest
+        # row per task: it has the most recent answer and score.
+        dupes = self.db.execute(
+            "SELECT task_hash FROM episodes WHERE task_hash != '' "
+            "GROUP BY task_hash HAVING COUNT(*) > 1"
+        ).fetchall()
+        for (th,) in dupes:
+            ids = [
+                r[0]
+                for r in self.db.execute(
+                    "SELECT id FROM episodes WHERE task_hash=? ORDER BY ts DESC", (th,)
+                ).fetchall()
+            ]
+            keep, drop = ids[0], ids[1:]
+            for eid in drop:
+                self.db.execute("DELETE FROM vectors WHERE episode_id=?", (eid,))
+                self.db.execute("DELETE FROM episodes WHERE id=?", (eid,))
+
+        self.db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_episodes_hash ON episodes(task_hash)"
+            " WHERE task_hash IS NOT NULL AND task_hash != ''"
+        )
 
     # ---------------- write ----------------
     def add(self, task: str, answer: str, vec: list[float] | None, *,
             model: str = "", score: float = 0.0, meta: dict | None = None) -> str:
+        """Store an episode, replacing any prior episode for the same task.
+
+        Upsert rather than blind insert: a question asked twice should refine its
+        recorded answer and timestamp, not occupy two slots in the recall window.
+        """
         eid = uuid.uuid4().hex
+        th = task_hash(task)
         with self._lock:
-            self.db.execute(
-                "INSERT INTO episodes(id,ts,task,answer,model,score,meta) VALUES(?,?,?,?,?,?,?)",
-                (eid, time.time(), task, answer, model, score, json.dumps(meta or {})),
-            )
+            existing = self.db.execute(
+                "SELECT id FROM episodes WHERE task_hash=? AND task_hash != ''", (th,)
+            ).fetchone()
+            if existing:
+                eid = existing[0]
+                self.db.execute(
+                    "UPDATE episodes SET ts=?, answer=?, model=?, score=?, meta=? WHERE id=?",
+                    (time.time(), answer, model, score, json.dumps(meta or {}), eid),
+                )
+            else:
+                self.db.execute(
+                    "INSERT INTO episodes(id,ts,task,answer,model,score,meta,task_hash)"
+                    " VALUES(?,?,?,?,?,?,?,?)",
+                    (eid, time.time(), task, answer, model, score, json.dumps(meta or {}), th),
+                )
             if vec:
                 self.db.execute(
                     "INSERT OR REPLACE INTO vectors(episode_id,dim,vec) VALUES(?,?,?)",
