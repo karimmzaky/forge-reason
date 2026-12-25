@@ -18,13 +18,20 @@ permissions:
 jobs:
   logic:
     name: logic (py${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    # Pin the OS per interpreter. ubuntu-latest has moved to 26.04, which no
+    # longer publishes a prebuilt Python 3.9 -- setup-python fails outright
+    # ("version '3.9' with architecture 'x64' was not found"). The project
+    # still declares requires-python >=3.9, so keep testing it on an image
+    # that can actually supply it rather than silently dropping support.
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        # pyproject declares requires-python >= 3.9, so pin both ends of the
-        # supported range rather than trusting a single default interpreter.
-        python-version: ["3.9", "3.12"]
+        include:
+          - python-version: "3.9"
+            os: ubuntu-22.04
+          - python-version: "3.12"
+            os: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v4
