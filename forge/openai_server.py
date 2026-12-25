@@ -145,6 +145,165 @@ def count_user_turns(messages) -> int:
     return sum(1 for m in messages or [] if m.get("role") == "user")
 
 
+# ---------- cross-session recall ----------
+# Agent traffic never reaches the harness, so without this the episodic memory is
+# write-only. Recall is best-effort: any failure returns None and the request is
+# forwarded exactly as it arrived.
+# Measured on this store: genuinely relevant hits score 0.75-1.00, unrelated
+# chatter 0.40-0.67. 0.72 sits in the gap, so idle turns get no injected noise.
+RECALL_MIN_SIM = float(os.environ.get("FORGE_RECALL_MIN_SIM", "0.72"))
+RECALL_TOP_K = int(os.environ.get("FORGE_RECALL_TOP_K", "3"))
+RECALL_MAX_CHARS = int(os.environ.get("FORGE_RECALL_MAX_CHARS", "900"))
+RECALL_MAX_ANSWER = int(os.environ.get("FORGE_RECALL_MAX_ANSWER", "220"))
+
+
+def _last_real_user_text(messages):
+    """Last user string that is a genuine question, not tool plumbing."""
+    for msg in reversed(messages or []):
+        if msg.get("role") != "user":
+            continue
+        txt = flatten_content(msg.get("content")).strip()
+        if not txt:
+            continue
+        low = txt.lower()
+        if low.startswith("[tool") or low.startswith("tool result"):
+            continue
+        return txt
+    return ""
+
+
+def recall_block(messages):
+    """Similar past episodes as a compact prompt block, or None.
+
+    Gated three ways so irrelevant history cannot pollute every turn:
+    a similarity floor, a cap on how many episodes, and a hard character budget.
+    """
+    if RECALL_MIN_SIM > 1.0 or RECALL_TOP_K < 1:
+        return None
+    task = _last_real_user_text(messages)
+    # Very short prompts ("ok", "yes") match almost anything; skip them.
+    if len(task) < 12:
+        return None
+
+    try:
+        eng = get_engine()
+        vec = eng.llm.embed(eng.embed_model, task)
+        if not vec:
+            return None
+        hits = eng.memory.search_vec(vec, k=RECALL_TOP_K, min_sim=RECALL_MIN_SIM)
+    except Exception:
+        return None
+    if not hits:
+        return None
+
+    lines = []
+    used = 0
+    cur = task.strip().lower()
+    for h in hits:
+        prev = (h.get("task") or "").strip().replace("\n", " ")
+        ans = (h.get("answer") or "").strip().replace("\n", " ")
+        if not prev or not ans:
+            continue
+        # A near-verbatim repeat of the current question would inject its own
+        # earlier answer back at the model. That is not memory, it is an echo.
+        if h.get("sim", 0) >= 0.985 or prev.strip().lower() == cur:
+            continue
+        entry = f"- Q: {prev[:180]}\n  A: {ans[:RECALL_MAX_ANSWER]}"
+        if used + len(entry) > RECALL_MAX_CHARS:
+            break
+        lines.append(entry)
+        used += len(entry)
+    if not lines:
+        return None
+
+    return (
+        "Notes from this assistant's own earlier sessions (retrieved by similarity;\n"
+        "they may be unrelated, and your current instructions take precedence):\n"
+        + "\n".join(lines)
+    )
+
+
+def apply_recall(body):
+    """Return a shallow copy of body with recall injected, or body unchanged."""
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return body
+
+    block = recall_block(messages)
+    if not block:
+        return body
+
+    out = dict(body)
+    new_msgs = list(messages)
+    # Append to an existing leading system message rather than adding a second
+    # one: some clients reject multiple system turns, and prepending would
+    # displace instruction priority.
+    for i, msg in enumerate(new_msgs):
+        if msg.get("role") in ("system", "developer"):
+            merged = dict(msg)
+            base = flatten_content(msg.get("content"))
+            merged["content"] = (base + "\n\n" + block) if base else block
+            new_msgs[i] = merged
+            break
+    else:
+        new_msgs.insert(0, {"role": "system", "content": block})
+
+    out["messages"] = new_msgs
+    return out
+
+
+# Recall is useless unless agent turns are also recorded; passthrough is a pure
+# proxy by nature, so storing happens here. Kept deliberately cheap and capped.
+LEARN_PASSTHROUGH = os.environ.get("FORGE_LEARN_PASSTHROUGH", "1") not in ("0", "false", "False", "")
+PASSTHROUGH_MAX_EPISODES = int(os.environ.get("FORGE_MAX_EPISODES", "400"))
+STORE_MIN_CHARS = 12
+
+
+def record_episode(user_text, answer_text, model_id=""):
+    """Store one completed turn for later recall. Best-effort; never raises."""
+    if not LEARN_PASSTHROUGH:
+        return
+    task = (user_text or "").strip()
+    answer = (answer_text or "").strip()
+    if len(task) < STORE_MIN_CHARS or not answer:
+        return
+    # Do not memorise tool plumbing or the assistant's own meta-answers.
+    low = task.lower()
+    if low.startswith("[tool") or low.startswith("tool result"):
+        return
+    try:
+        eng = get_engine()
+        vec = eng.llm.embed(eng.embed_model, task)
+        if not vec:
+            return
+        eng.memory.add(task, answer[:2000], vec, model=model_id or eng.model,
+                       score=0.5, meta={"route": "passthrough"})
+        _prune_episodes(eng.memory)
+    except Exception:
+        return
+
+
+def _prune_episodes(memory, keep=None):
+    """Keep the episodic store bounded; chat turns accumulate fast."""
+    keep = keep or PASSTHROUGH_MAX_EPISODES
+    try:
+        with memory._lock:
+            total = memory.db.execute("SELECT COUNT(*) FROM episodes").fetchone()[0]
+            if total <= keep:
+                return
+            doomed = [
+                r[0] for r in memory.db.execute(
+                    "SELECT id FROM episodes ORDER BY ts ASC LIMIT ?", (total - keep,)
+                ).fetchall()
+            ]
+            for eid in doomed:
+                memory.db.execute("DELETE FROM vectors WHERE episode_id=?", (eid,))
+                memory.db.execute("DELETE FROM episodes WHERE id=?", (eid,))
+            memory.db.commit()
+    except Exception:
+        return
+
+
 def wants_harness(body: dict) -> bool:
     """Harness only for a bare, self-contained question.
 
@@ -700,6 +859,14 @@ class Handler(BaseHTTPRequestHandler):
         """
         fwd = dict(body)
         fwd["model"] = os.environ.get("FORGE_UPSTREAM_MODEL") or UPSTREAM_MODEL
+        # Inject recalled episodes. Best-effort: on any failure the request is
+        # forwarded byte-identical to what the client sent.
+        if os.environ.get("FORGE_RECALL", "1") not in ("0", "false", "False", ""):
+            try:
+                fwd = apply_recall(fwd)
+            except Exception:
+                fwd = dict(body)
+                fwd["model"] = os.environ.get("FORGE_UPSTREAM_MODEL") or UPSTREAM_MODEL
         # Keep the upstream model resident. Clients never send keep_alive, and the
         # Mac's ollama default (10m) would evict the 30B between calls, making
         # every cold public request pay a ~57s reload. FORGE_KEEP_ALIVE overrides.
@@ -738,6 +905,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
             self.end_headers()
+            collected = []
             try:
                 while True:
                     line = resp.readline()
@@ -745,6 +913,18 @@ class Handler(BaseHTTPRequestHandler):
                         break
                     self.wfile.write(line)
                     self.wfile.flush()
+                    # Accumulate text so a streamed turn is still memorable.
+                    if line.startswith(b"data: "):
+                        chunk = line[6:].strip()
+                        if chunk and chunk != b"[DONE]":
+                            try:
+                                obj = json.loads(chunk)
+                                delta = (obj.get("choices") or [{}])[0].get("delta") or {}
+                                piece = delta.get("content")
+                                if piece:
+                                    collected.append(piece)
+                            except Exception:
+                                pass
             except (BrokenPipeError, ConnectionResetError):
                 pass
             finally:
@@ -752,6 +932,12 @@ class Handler(BaseHTTPRequestHandler):
                     resp.close()
                 except Exception:
                     pass
+                if collected:
+                    try:
+                        record_episode(_last_real_user_text(fwd.get("messages")),
+                                       "".join(collected))
+                    except Exception:
+                        pass
             self.close_connection = True
             return
 
@@ -766,6 +952,24 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
+        try:
+            self.wfile.flush()
+        except Exception:
+            pass
+        # Record after the client already has its answer, so embedding never
+        # delays the response.
+        try:
+            parsed = json.loads(raw)
+            choice = (parsed.get("choices") or [{}])[0]
+            reply = choice.get("message") or {}
+            reply_text = flatten_content(reply.get("content"))
+            # Skip tool-call turns: they are intermediate plumbing, and storing a
+            # bare tool call would poison recall with context-free fragments.
+            if reply_text and not reply.get("tool_calls"):
+                record_episode(_last_real_user_text(fwd.get("messages")),
+                               reply_text, parsed.get("model", ""))
+        except Exception:
+            pass
 
     def _stream_harness(self, text: str, created: int, meta: dict) -> None:
         """Emit one content delta then DONE.
