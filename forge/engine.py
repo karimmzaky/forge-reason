@@ -125,14 +125,17 @@ def wants_compute(task: str) -> bool:
     # see it. A percentage of a quantity is arithmetic every time.
     if re.search(r"\d+(?:\.\d+)?\s*%\s*(of|off|from)\b", t, re.I):
         return True
-    # Weak signals: "exact", "split", "share", "interest", "multiplied" are ordinary
-    # English too. "Give the exact fix in order" is not a sum, but an earlier version
-    # treated it as one: that routed an infrastructure question into the arithmetic
-    # path, where the calc fallback answered it with a stray integer. Only count a
-    # weak signal when a number sits close enough to be the thing being computed.
-    for m in re.finditer(r"\b(exact(ly)?|split|share|interest|multiplied|divided)\b", t, re.I):
-        window = t[max(0, m.start() - 40): m.end() + 40]
-        if re.search(r"\d", window) and re.search(r"[+\-*/^]|\btimes\b|\bby\b", window, re.I):
+    # Weak signals: "exact", "split", "share", "interest" are ordinary English too.
+    # "Give the exact fix in order" is not a sum. Note "exact" and "exactly" are
+    # deliberately NOT here: they modify a request, they never perform an operation,
+    # and a wide window let `ORDER BY ... LIMIT 20 ... exact index` count as
+    # arithmetic, which sent a SQL tuning question into the compute path and had
+    # the calc fallback answer it with a bare number. A weak word only counts when
+    # the operation sits right beside it: a number, then a real operator, then a
+    # number -- the same shape ARITH_RE wants, just anchored on the word.
+    for m in re.finditer(r"\b(split|share|interest)\b", t, re.I):
+        window = t[m.end(): m.end() + 28]
+        if re.search(r"\d", window) and re.search(r"[+\-*/^%]|\btimes\b|\bbetween\b", window, re.I):
             return True
     return bool(ARITH_RE.search(t))
 
@@ -735,12 +738,23 @@ class Engine:
         att.tool = {"kind": "calc-fallback", "expr": expr, "value": got["value"]}
         return att
 
-    def _vote(self, attempts: list[Attempt]) -> Attempt:
+    def _vote(self, attempts: list[Attempt], task: str = "") -> Attempt:
         live = [a for a in attempts if a.text.strip()]
         if not live:
             return attempts[-1] if attempts else Attempt(text="", model=self.model, error="no output")
         # Execution beats opinion: a verified run outranks a critic's PASS.
         order = {"CACHE": 0, "TOOL": 1, "PASS": 2, "REFINED": 3, "": 4, "FAIL": 5}
+
+        # A calc result is only authoritative when the task is actually arithmetic.
+        # Verified execution normally outranks opinion, but that rule is what let a
+        # bare "200000" replace a full SQL tuning answer: the task was misrouted into
+        # the compute path, so the tool "won" on an unrelated integer. If the task is
+        # not arithmetic, a bare-number tool result is demoted below prose instead of
+        # being trusted just because it came from a tool.
+        arithmetic_task = wants_compute(task)
+
+        def is_bare_number(a: Attempt) -> bool:
+            return bool(re.fullmatch(r"[-+]?\d+(\.\d+)?", a.answer.strip() or "x"))
 
         def substantive(a: Attempt) -> int:
             """0 for an answer too thin to resolve any real request.
@@ -766,7 +780,8 @@ class Engine:
             focused = 0 if tool.get("kind") == "calc-fallback" else 1
             # Among equally-graded answers prefer the substantial one; among
             # substantial ones prefer the tighter. Never a bare token over prose.
-            return (order.get(a.verdict, 3), substantive(a), focused, len(a.answer))
+            demoted = 6 if (not arithmetic_task and is_bare_number(a)) else order.get(a.verdict, 3)
+            return (demoted, substantive(a), focused, len(a.answer))
 
         live.sort(key=rank)
         return live[0]
@@ -834,7 +849,7 @@ class Engine:
             if extra is not None:
                 drafts.append(extra)
 
-        best = self._vote(drafts)
+        best = self._vote(drafts, task=task)
         t_vote = time.time()
         res = Result(
             task=task,
