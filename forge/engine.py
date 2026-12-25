@@ -190,6 +190,15 @@ _MATH_TERM_RE = re.compile(
     r"decimal places|round(?:ed)? to)\b",
     re.I,
 )
+# Word problems that are unmistakably arithmetic but name no operation in the
+# list above. Both require real parameters, so "explain compound interest" and
+# "what does raising to a power mean" do not qualify.
+_COMPOUND_RE = re.compile(r"\bcompound(?:ed|ing)?\b|\bcompound interest\b", re.I)
+_POWER_RE = re.compile(
+    r"\b\d[\d,.]*\s*(?:to the power (?:of\s*)?|raised to (?:the power (?:of\s*)?)?)"
+    r"\d[\d,.]*",
+    re.I,
+)
 _COMPUTE_VERB_RE = re.compile(r"\b(compute|calculate|evaluate|solve)\b", re.I)
 
 
@@ -240,6 +249,21 @@ def wants_compute(task: str) -> bool:
     if _MATH_TERM_RE.search(t):
         return True
     if re.search(r"\d+(?:\.\d+)?\s*%\s*(of|off|from)\b", t, re.I):
+        return True
+
+    # Compound-growth word problems: "1000 at 7.5% compounded yearly for 12
+    # years", "if I invest 1000 at 7.5% annual interest". The prose guard above
+    # has already excluded "explain how compound interest works", so reaching
+    # here with a principal and a rate means the user wants the number.
+    if _COMPOUND_RE.search(t) and re.search(r"\d", t) and re.search(
+        r"\d+(?:\.\d+)?\s*%|\b(?:rate|interest|annum|annual|yearly|per year)\b",
+        t,
+        re.I,
+    ):
+        return True
+
+    # Integral powers: "2 to the power 40", "3 raised to the power 23".
+    if _POWER_RE.search(t):
         return True
 
     # An explicit compute verb plus something to compute.

@@ -259,3 +259,59 @@ def test_classify(task: str, expected: str) -> None:
     from forge.engine import classify
 
     assert classify(task) == expected
+
+
+# --------------------------------------------------------------------------
+# 4. Word problems that are arithmetic but name no operation
+#
+# Regression, found by asking FORGE the same sum two ways. The eval wording
+# ("What is 1000 compounded at 7.5% annually...") routed to the calculator,
+# but the natural phrasing ("If I invest 1000 at 7.5% annual interest
+# compounded yearly...") did not -- and the model, doing it by hand, returned
+# 2381.79 instead of 2381.78. The tool would never make that error.
+#
+# These tests pin the shapes that were missing. The negative cases matter
+# just as much: "explain compound interest" must stay prose.
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "task",
+    [
+        # compound growth, stated several ordinary ways
+        "If I invest 1000 riyals at 7.5% annual interest compounded yearly for 12 years, what is the final amount?",
+        "What is 1000 compounded at 7.5% annually for 12 years? Give the amount to two decimal places.",
+        "500 riyals grows at 5% per year, compounded. What do I have after 10 years?",
+        "Compute 25000 compounded at 3.2% for 20 years.",
+        # integral powers
+        "What is 2 to the power 40? Give the exact integer.",
+        "What is 3 to the power 23?",
+        "What is 5 raised to the power 12?",
+        "What is 7 to the power of 9?",
+    ],
+)
+def test_arithmetic_word_problems_route_to_the_tool(task: str) -> None:
+    from forge.engine import wants_compute
+
+    assert wants_compute(task) is True
+
+
+@pytest.mark.parametrize(
+    "task",
+    [
+        # asking what a concept *is* is prose, even with a number present
+        "Explain how compound interest works to a 10-year-old using 100 riyals as an example.",
+        "What does compound interest mean?",
+        "Explain why 1000 riyals grows over 12 years.",
+        "What is the difference between compound and simple interest on 1000 riyals?",
+        # powers discussed, not computed
+        "Why does raising a number to a power grow so fast?",
+        # the older prose traps must not regress
+        "What is the difference between TCP and UDP?",
+        "How many of the 12 pods on 3 nodes failed?",
+        "What are your thoughts on interest rates in 2027?",
+    ],
+)
+def test_concept_questions_stay_prose(task: str) -> None:
+    from forge.engine import wants_compute
+
+    assert wants_compute(task) is False
