@@ -87,7 +87,7 @@ def _numbers(text: str) -> list[str]:
 
 
 ARITH_RE = re.compile(
-    r"(\d[\d,\s]*)\s*([x\u00d7*+\-/^]|times|multiplied by|plus|minus|divided by)\s*(\d"
+    r"(\d[\d,\s]*)\s*([x\u00d7*+\-/^%]|times|multiplied by|plus|minus|divided by)\s*(\d"
     r"|\b(compute|calculate|how many|what is|exactly|remainder|modulo|factorial|square root|compound(ed)?)\b)",
     re.I,
 )
@@ -117,10 +117,23 @@ def wants_compute(task: str) -> bool:
     t = task or ""
     if not re.search(r"\d", t):
         return False
-    if re.search(r"\b(compute|calculate|exactly|exact|remainder|modulo|factorial|square root|"
-                 r"compound|compounded|interest|split|share|divisible|quotient|"
-                 r"to the power|multiplied|divided|percent|percentage)\b", t, re.I):
+    # Strong signals: these words mean arithmetic no matter what else is present.
+    if re.search(r"\b(compute|calculate|remainder|modulo|factorial|square root|cube root|"
+                 r"divisible|quotient|to the power|percent|percentage|how many)\b", t, re.I):
         return True
+    # "15% of 240" has no operator between two numbers, so the pattern below cannot
+    # see it. A percentage of a quantity is arithmetic every time.
+    if re.search(r"\d+(?:\.\d+)?\s*%\s*(of|off|from)\b", t, re.I):
+        return True
+    # Weak signals: "exact", "split", "share", "interest", "multiplied" are ordinary
+    # English too. "Give the exact fix in order" is not a sum, but an earlier version
+    # treated it as one: that routed an infrastructure question into the arithmetic
+    # path, where the calc fallback answered it with a stray integer. Only count a
+    # weak signal when a number sits close enough to be the thing being computed.
+    for m in re.finditer(r"\b(exact(ly)?|split|share|interest|multiplied|divided)\b", t, re.I):
+        window = t[max(0, m.start() - 40): m.end() + 40]
+        if re.search(r"\d", window) and re.search(r"[+\-*/^]|\btimes\b|\bby\b", window, re.I):
+            return True
     return bool(ARITH_RE.search(t))
 
 GRADER = (
@@ -131,6 +144,10 @@ GRADER = (
     "VERDICT: PASS or FAIL\n"
     "NOTE: one sentence naming the single most important defect, or 'none'."
 )
+
+
+class _SkipStore(Exception):
+    """Internal signal: this answer must not be written to memory at all."""
 
 
 @dataclass
@@ -480,6 +497,15 @@ class Engine:
             a.verdict = "PASS" if re.search(r"VERDICT:\s*PASS", txt, re.I) else "FAIL"
             m = re.search(r"NOTE:\s*(.+)", txt, re.I)
             a.note = (m.group(1).strip() if m else "")[:300]
+            # A grader that says PASS on a token where the task plainly asked for
+            # prose is wrong, and a PASS is what makes an answer cache permanently
+            # (see _cached_answer: score 1.0 + similarity 0.98 replays forever).
+            # Refuse that specific contradiction rather than trusting the verdict.
+            body = a.answer.strip()
+            if a.verdict == "PASS" and len(body) < 30 and len(task) >= 80:
+                a.verdict = "FAIL"
+                a.note = "answer too thin to resolve a long request"
+                self._log("grade: overrode PASS on a bare-token answer")
         except Exception as e:
             a.verdict = ""
             a.note = f"grader error: {e}"
@@ -680,6 +706,16 @@ class Engine:
         expr = expr.strip().strip("`").strip().rstrip("=").strip()
         if not expr or len(expr) > 300:
             return None
+        # A translation that carries no symbol from the task itself is a guess, not a
+        # computation. When "give the exact fix in order" was misrouted here, the
+        # translator produced a bare literal and the result replaced a real answer
+        # with a meaningless integer. Require the expression to share a number with
+        # the task (or be a real operator/function expression).
+        task_nums = set(re.findall(r"\d+(?:\.\d+)?", task or ""))
+        expr_nums = set(re.findall(r"\d+(?:\.\d+)?", expr))
+        if task_nums and expr_nums and not (task_nums & expr_nums):
+            self._log(f"calc fallback: expression shares no number with task, rejected {expr[:60]}")
+            return None
         if not _is_real_expression(expr):
             self._log(f"calc fallback: rejected non-computing expression {expr[:60]}")
             return None
@@ -706,14 +742,31 @@ class Engine:
         # Execution beats opinion: a verified run outranks a critic's PASS.
         order = {"CACHE": 0, "TOOL": 1, "PASS": 2, "REFINED": 3, "": 4, "FAIL": 5}
 
+        def substantive(a: Attempt) -> int:
+            """0 for an answer too thin to resolve any real request.
+
+            Earlier this ranked shorter answers FIRST ("short = 0 if len <= 120"),
+            which made a bare "1" outrank a correct paragraph whenever the drafts
+            disagreed. Concision is not evidence of correctness: a one-character
+            answer to a "give the exact fix in order" question is a failure, not a
+            win. Length now only breaks ties between answers that are both real.
+            """
+            body = a.answer.strip()
+            if len(body) < 30 and len(a.text.strip()) > 400:
+                # The extractor found a short value inside a long derivation; that
+                # is a parsing artefact, not a terse answer.
+                return 1
+            return 0 if len(body) >= 30 else 1
+
         def rank(a: Attempt):
             tool = a.tool if isinstance(a.tool, dict) else {}
             # A focused translation step is the most trustworthy computation: the
             # model wrote one expression for the whole problem, so there is no
             # half-finished intermediate to launder a guess through.
             focused = 0 if tool.get("kind") == "calc-fallback" else 1
-            short = 0 if len(a.answer.strip()) <= 120 else 1
-            return (order.get(a.verdict, 3), focused, short, len(a.answer))
+            # Among equally-graded answers prefer the substantial one; among
+            # substantial ones prefer the tighter. Never a bare token over prose.
+            return (order.get(a.verdict, 3), substantive(a), focused, len(a.answer))
 
         live.sort(key=rank)
         return live[0]
@@ -808,15 +861,27 @@ class Engine:
         if self.learn and res.answer:
             try:
                 vec = self.llm.embed(self.embed_model, task)
+                # Only a PASS or TOOL answer is safe to replay from cache later. An
+                # ungraded answer (verdict "") was never actually checked, so storing
+                # it at 1.0 lets a wrong answer become permanent: the cache only
+                # requires score 1.0 and similarity 0.98.
+                score = 1.0 if best.verdict in ("PASS", "TOOL") else 0.5
+                if best.verdict not in ("PASS", "TOOL") and len(res.answer.strip()) < 30:
+                    self._log("learn: skipped storing a thin unverified answer")
+                    score = -1.0  # sentinel: do not store at all
+                if score < 0:
+                    raise _SkipStore()
                 res.episode_id = self.memory.add(
                     task,
                     res.answer,
                     vec,
                     model=best.model,
-                    score=1.0 if best.verdict in ("PASS", "TOOL") else 0.5,
+                    score=score,
                     meta={"mode": mode, "verdict": best.verdict},
                 )
                 self._log(f"learn: stored {res.episode_id[:8]}")
+            except _SkipStore:
+                res.notes.append("not stored: thin unverified answer")
             except Exception as e:
                 res.notes.append(f"memory write failed: {e}")
 
