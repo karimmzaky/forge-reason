@@ -24,3 +24,9 @@ forge = "forge.cli:main"
 
 [tool.setuptools]
 packages = ["forge"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+# The suite is pure logic: no model, no network, no disk. If a test ever needs
+# Ollama, it belongs in `forge eval`, not here.
