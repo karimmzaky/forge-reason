@@ -51,7 +51,7 @@ no pip dependencies, no build step, no API key.
 
 ```bash
 git clone https://github.com/karimmzaky/forge-reason.git
-cd forge
+cd forge-reason
 sh install.sh            # creates ~/.forge/venv, touches nothing global
 
 ollama pull qwen3:8b
