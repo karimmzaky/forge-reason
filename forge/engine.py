@@ -113,9 +113,9 @@ def _is_real_expression(expr: str) -> bool:
     return False
 
 def _has_real_operation(text: str) -> bool:
-    """True only if `text` contains an actual computation, not a lookalike.
+    r"""True only if `text` contains an actual computation, not a lookalike.
 
-    A bare `[+\\-*/^%]` test is too generous: `-` appears in "10-year-old" and in
+    A bare `[+\-*/^%]` test is too generous: `-` appears in "10-year-old" and in
     "state-of-the-art", `/` in a file path, and `*` in a glob or a footnote
     marker. Those are punctuation, not arithmetic. Requiring the operator to be
     *surrounded by numbers* is what makes the test mean what it says.
@@ -125,7 +125,7 @@ def _has_real_operation(text: str) -> bool:
     # digit (op) digit, allowing spaces and thousands separators. The operator
     # must not itself be glued to letters, so "10-year-old" cannot match: there
     # is no digit after the hyphen.
-    if re.search(r"\d[\d,\s]*\s*[+\-*/^%]\s*\d", text):
+    if re.search(r"\d[\d,\s]*\s*[+\-*/^%x\u00d7]\s*\d", text):
         return True
     # Spelled-out but unambiguous: "120 between 3" is a division, "3 times 4" a
     # product. These read as operations to any human, so accept them by name.
@@ -137,33 +137,147 @@ def _has_real_operation(text: str) -> bool:
     return False
 
 
+# --- routing ---------------------------------------------------------------
+#
+# The question "does this task need arithmetic?" has been answered by keyword
+# matching since the first commit, and that approach failed six times in a row:
+# "exact" read as a sum, "exactly" read as a sum, a 20-character window letting
+# `ORDER BY ... LIMIT 20 ... exact index` count, a bare number outranking prose,
+# and finally the hyphen in "10-year-old" reading as subtraction. Each patch was
+# correct and each was reactive -- there was always another word.
+#
+# The design below inverts the default. A task is arithmetic only when its
+# *shape* is arithmetic: strip the ordinary English scaffolding that asks the
+# question ("what is", "how many", "give me", "in a minute"), and if everything
+# left is operands and operators, it is a sum. Prose is the default, not the
+# exception, so a new word cannot silently opt a question into the compute path.
+#
+# Explicit compute verbs and named math operations still force the compute path,
+# because "compute the checksum" and "how many pods" are ordinary English that
+# happen to contain those words.
+
+# Words that ask a question or frame a quantity but perform no operation.
+_QUESTION_WORDS = (
+    "what|whats|what's|is|are|was|were|the|a|an|of|in|on|at|to|for|please|"
+    "just|only|answer|answers|equal|equals|exactly|exact|integer|number|"
+    "numeric|result|value|give|me|tell|compute|calculate|evaluate|solve|"
+    "how|many|much|it|its|this|that|there|and|then|if|per|each|total|overall|"
+    "second|seconds|minute|minutes|hour|hours|day|days|week|weeks|month|months|"
+    "year|years|people|person|apples|apple|items|item|do|does|did|i|you|we|"
+    "they|he|she|have|has|had|get|gets|buy|bought|eat|eats|ate|left|remaining|"
+    "now|leftover|altogether|combined"
+)
+
+_QUESTION_TOKEN_RE = re.compile(r"^(?:" + _QUESTION_WORDS + r")$")
+# Tokens that are arithmetic on their own.
+_OPERAND_RE = re.compile(r"^\d[\d,.]*$|^\d+(?:\.\d+)?%$")
+_OPERATOR_TOKENS = {
+    "+", "-", "*", "/", "^", "%", "(", ")", "=", "\u00d7", "x",
+    "times", "multiplied", "multiply", "divided", "divide", "plus", "minus",
+    "between", "by",
+}
+_OPERATOR_RE = re.compile(r"^[+\-*/^%()=\u00d7]$")
+
+# A request that asks for an explanation is prose even when it mentions a
+# number. Only an explicit compute verb or a named math operation overrides it.
+_PROSE_INTENT_RE = re.compile(
+    r"\b(explain|why|describe|what does|what is the difference|walk me through|"
+    r"how do i|how can i|troubleshoot|impact of|matters|means|compare)\b",
+    re.I,
+)
+_MATH_TERM_RE = re.compile(
+    r"\b(factorial|square root|cube root|modulo|remainder|divisible|quotient|"
+    r"decimal places|round(?:ed)? to)\b",
+    re.I,
+)
+_COMPUTE_VERB_RE = re.compile(r"\b(compute|calculate|evaluate|solve)\b", re.I)
+
+
+def _is_arithmetic_shaped(task: str) -> bool:
+    """True if, with the question scaffolding removed, only operands remain."""
+    tokens = re.findall(r"[a-z']+|\d[\d,.]*|[+\-*/^%()=\u00d7]|\S", (task or "").lower())
+    kept = []
+    for tok in tokens:
+        if _QUESTION_TOKEN_RE.match(tok):
+            continue
+        if re.fullmatch(r"[.,;:!?\"'`]", tok):
+            continue
+        kept.append(tok)
+    if len(kept) < 3:
+        return False
+    if not any(_OPERAND_RE.match(tok) for tok in kept):
+        return False
+    if not any(
+        _OPERATOR_RE.match(tok) or tok in _OPERATOR_TOKENS for tok in kept
+    ):
+        return False
+    return all(
+        _OPERAND_RE.match(tok)
+        or _OPERATOR_RE.match(tok)
+        or tok in _OPERATOR_TOKENS
+        for tok in kept
+    )
+
+
 def wants_compute(task: str) -> bool:
-    """True when the answer depends on arithmetic a model will get wrong by hand."""
-    t = task or ""
+    """True when the answer depends on arithmetic a model will get wrong by hand.
+
+    Prose is the default. A task has to prove it is a sum -- by shape, by an
+    explicit compute verb, or by naming an operation that only arithmetic has.
+    """
+    t = (task or "").strip()
     if not re.search(r"\d", t):
         return False
-    # Strong signals: these words mean arithmetic no matter what else is present.
-    if re.search(r"\b(compute|calculate|remainder|modulo|factorial|square root|cube root|"
-                 r"divisible|quotient|to the power|percent|percentage|how many)\b", t, re.I):
+
+    # A question asking for explanation is prose unless it also names a real
+    # mathematical operation. This is what stops "how many pods failed on 3
+    # nodes" and "what percentage of my 4 servers" from routing to a calculator.
+    if _PROSE_INTENT_RE.search(t) and not _COMPUTE_VERB_RE.search(t) \
+            and not _MATH_TERM_RE.search(t):
+        return False
+
+    # Named operations that exist nowhere in ordinary prose.
+    if _MATH_TERM_RE.search(t):
         return True
-    # "15% of 240" has no operator between two numbers, so the pattern below cannot
-    # see it. A percentage of a quantity is arithmetic every time.
     if re.search(r"\d+(?:\.\d+)?\s*%\s*(of|off|from)\b", t, re.I):
         return True
-    # Weak signals: "split", "share", "interest" are ordinary English too.
-    # "exact" and "exactly" are deliberately NOT in this list: they modify a
-    # request, they never perform an operation.
-    #
-    # A weak word only counts when a real operation sits right beside it. That
-    # operation must have the full digit-operator-digit shape -- not merely a
-    # character that happens to be arithmetic. "Split 120 between 3 people" is a
-    # sum; "compound interest ... 10-year-old" is not, and an earlier version
-    # counted the hyphen in "10-year-old" as subtraction and answered that
-    # question with a bare "10.25".
+
+    # An explicit compute verb plus something to compute.
+    if _COMPUTE_VERB_RE.search(t) and (
+        _has_real_operation(t) or re.search(r"\d+(?:\.\d+)?\s*%", t)
+    ):
+        return True
+
+    # Rate questions: "500 requests per second, how many in a minute".
+    if re.search(
+        r"\d[\d,.]*\s+\S+\s+per\s+(?:second|minute|hour|day|week|month)", t, re.I
+    ) and re.search(r"\bhow (?:many|much)\b", t, re.I):
+        return True
+
+    # Weak words only count when a real operation sits right beside them.
     for m in re.finditer(r"\b(split|share|interest)\b", t, re.I):
-        window = t[m.end(): m.end() + 30]
-        if _has_real_operation(window):
+        if _has_real_operation(t[m.end(): m.end() + 30]):
             return True
+
+    # The structural test: is the task arithmetic once scaffolding is removed?
+    if _is_arithmetic_shaped(t):
+        return True
+
+    # "how many" plus a stated change is a word problem.
+    if re.search(r"\bhow (?:many|much)\b", t, re.I):
+        if _has_real_operation(t):
+            return True
+        nums = re.findall(
+            r"\b\d[\d,.]*\b|\b(?:one|two|three|four|five|six|seven|eight|nine|"
+            r"ten|eleven|twelve|twenty|thirty|fifty|hundred|thousand)\b",
+            t, re.I,
+        )
+        if len(nums) >= 2 and re.search(
+            r"\b(more|left|remaining|altogether|total|each|per|combined|in a|in an|"
+            r"after|before)\b", t, re.I,
+        ):
+            return True
+
     return bool(ARITH_RE.search(t))
 
 GRADER = (

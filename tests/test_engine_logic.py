@@ -67,6 +67,28 @@ PROSE_TASKS = [
     "access?",
     "Postgres 14 keeps choosing a seq scan on a 3 million row table despite an "
     "index. Give the exact reason and the exact fix.",
+    # --- second-generation adversarial cases ---------------------------------
+    # Each of these contains digits, a math-sounding word, or both, and each
+    # is genuinely a question about systems rather than a sum.
+    "How do I compute the md5 checksum of a 500MB file in Python?",
+    "Explain what a 404 means to a 10-year-old.",
+    "Split the monolith into 3 services without downtime. Give the exact plan.",
+    "Why does my request take 2 seconds instead of 200ms? Explain and give the exact fix.",
+    "What is the difference between HTTP 500 and 502? Give the exact answer.",
+    "Interest rates rose 5% this year in the 3 major economies. Explain why "
+    "that matters for mortgages.",
+    "Set up a TLS certificate for 2 domains on nginx. Give the exact config.",
+    "How many of the 12 pods on 3 nodes failed? Give the exact kubectl command.",
+    "What percentage of my 4 servers are on the 3 failing racks? Explain the impact.",
+    "Share the 500GB dataset with 3 colleagues without a registry. Explain the steps.",
+    "Write a systemd unit that restarts a service after 3 failures.",
+    "What is the exact reason my 2 replicas disagree on port 8080?",
+    "Give me the exact syntax for a for loop over 10 items in bash.",
+    "My app uses 1.5GB of RAM and keeps getting OOM-killed at 2GB. Explain why.",
+    "What is 5x latency amplification in a 3-tier call chain? Explain the effect.",
+    "Describe how a 4-node cluster elects a leader.",
+    "How do I migrate 200 tables to a new schema without downtime? Explain the approach.",
+    "Compare 2 approaches to rate limiting at 10000 rps. Explain the tradeoffs.",
 ]
 
 ARITHMETIC_TASKS = [
@@ -82,6 +104,17 @@ ARITHMETIC_TASKS = [
     "I have 3 apples. I eat one, then buy 4 more. How many do I have?",
     "Split 120 between 3 people.",
     "Compute the interest on 1000 at 5% for 3 years.",
+    # --- shapes the inverted predicate must not break -----------------------
+    # Bare expressions, spelled operators, and apostrophe contractions.
+    "9876*5432",
+    "12.5% of 800",
+    "45*12",
+    "What's 7 * 8?",
+    "2+2",
+    "What is 1000000 divided by 37?",
+    "Calculate 2^32.",
+    "What is 100 - 37?",
+    "Round 2364.33 to 2 decimal places.",
 ]
 
 
