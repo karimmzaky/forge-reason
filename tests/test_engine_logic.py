@@ -55,6 +55,18 @@ PROSE_TASKS = [
     "Write a haiku about the sea.",
     "Explain what DNS does in one sentence.",
     "Write a function that reverses a string.",
+    # A hyphen inside a word is punctuation, not subtraction. This one shipped
+    # broken: "interest" plus the "-" in "10-year-old" read as an operation and
+    # the question was answered with a bare "10.25".
+    "Explain how compound interest works to a 10-year-old, using 100 riyals "
+    "as the example.",
+    # Weak words in ordinary prose, digits present but no operation.
+    "We need to split traffic between 2 nginx upstreams during a deploy "
+    "without downtime. Give the exact config.",
+    "How do I share a 500MB Docker image with a teammate who has no registry "
+    "access?",
+    "Postgres 14 keeps choosing a seq scan on a 3 million row table despite an "
+    "index. Give the exact reason and the exact fix.",
 ]
 
 ARITHMETIC_TASKS = [
@@ -69,6 +81,7 @@ ARITHMETIC_TASKS = [
     "If a server handles 500 requests per second, how many in a minute?",
     "I have 3 apples. I eat one, then buy 4 more. How many do I have?",
     "Split 120 between 3 people.",
+    "Compute the interest on 1000 at 5% for 3 years.",
 ]
 
 
@@ -95,6 +108,30 @@ def test_bare_keyword_is_not_enough() -> None:
     """
     assert wants_compute("Give me the exact wording of the policy.") is False
     assert wants_compute("What is the exact number of employees?") is False
+
+
+@pytest.mark.parametrize(
+    "fragment,expected",
+    [
+        # Hyphens and slashes inside words or paths are punctuation, not operators.
+        ("10-year-old, usi", False),
+        ("state-of-the-art 3-tier", False),
+        ("see /etc/passwd here", False),
+        # Real arithmetic must still be recognised.
+        ("120 between 3 people", True),
+        ("3 times 4 apples", True),
+        ("2 * 5 and more", True),
+    ],
+)
+def test_real_operation_detection(fragment: str, expected: bool) -> None:
+    """The operator test must require a digit-operator-digit shape.
+
+    A bare character test counted the hyphen in "10-year-old" as subtraction,
+    which is how a question about compound interest got answered with 10.25.
+    """
+    from forge.engine import _has_real_operation
+
+    assert _has_real_operation(fragment) is expected
 
 
 # --------------------------------------------------------------------------

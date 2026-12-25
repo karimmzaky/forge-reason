@@ -112,6 +112,31 @@ def _is_real_expression(expr: str) -> bool:
                 return True
     return False
 
+def _has_real_operation(text: str) -> bool:
+    """True only if `text` contains an actual computation, not a lookalike.
+
+    A bare `[+\\-*/^%]` test is too generous: `-` appears in "10-year-old" and in
+    "state-of-the-art", `/` in a file path, and `*` in a glob or a footnote
+    marker. Those are punctuation, not arithmetic. Requiring the operator to be
+    *surrounded by numbers* is what makes the test mean what it says.
+    """
+    if not text:
+        return False
+    # digit (op) digit, allowing spaces and thousands separators. The operator
+    # must not itself be glued to letters, so "10-year-old" cannot match: there
+    # is no digit after the hyphen.
+    if re.search(r"\d[\d,\s]*\s*[+\-*/^%]\s*\d", text):
+        return True
+    # Spelled-out but unambiguous: "120 between 3" is a division, "3 times 4" a
+    # product. These read as operations to any human, so accept them by name.
+    if re.search(r"\d\s*(times|multiplied by|divided by|plus|minus|times as many)\s*\d",
+                 text, re.I):
+        return True
+    if re.search(r"\d\s+between\s+\d", text, re.I):
+        return True
+    return False
+
+
 def wants_compute(task: str) -> bool:
     """True when the answer depends on arithmetic a model will get wrong by hand."""
     t = task or ""
@@ -125,17 +150,19 @@ def wants_compute(task: str) -> bool:
     # see it. A percentage of a quantity is arithmetic every time.
     if re.search(r"\d+(?:\.\d+)?\s*%\s*(of|off|from)\b", t, re.I):
         return True
-    # Weak signals: "exact", "split", "share", "interest" are ordinary English too.
-    # "Give the exact fix in order" is not a sum. Note "exact" and "exactly" are
-    # deliberately NOT here: they modify a request, they never perform an operation,
-    # and a wide window let `ORDER BY ... LIMIT 20 ... exact index` count as
-    # arithmetic, which sent a SQL tuning question into the compute path and had
-    # the calc fallback answer it with a bare number. A weak word only counts when
-    # the operation sits right beside it: a number, then a real operator, then a
-    # number -- the same shape ARITH_RE wants, just anchored on the word.
+    # Weak signals: "split", "share", "interest" are ordinary English too.
+    # "exact" and "exactly" are deliberately NOT in this list: they modify a
+    # request, they never perform an operation.
+    #
+    # A weak word only counts when a real operation sits right beside it. That
+    # operation must have the full digit-operator-digit shape -- not merely a
+    # character that happens to be arithmetic. "Split 120 between 3 people" is a
+    # sum; "compound interest ... 10-year-old" is not, and an earlier version
+    # counted the hyphen in "10-year-old" as subtraction and answered that
+    # question with a bare "10.25".
     for m in re.finditer(r"\b(split|share|interest)\b", t, re.I):
-        window = t[m.end(): m.end() + 28]
-        if re.search(r"\d", window) and re.search(r"[+\-*/^%]|\btimes\b|\bbetween\b", window, re.I):
+        window = t[m.end(): m.end() + 30]
+        if _has_real_operation(window):
             return True
     return bool(ARITH_RE.search(t))
 
