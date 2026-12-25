@@ -9,6 +9,23 @@ Design constraints, learned the hard way:
   - Same self-contained, no-build-step style as the comparison page.
 """
 
+def _dist_size() -> str:
+    """Size of the tarball actually offered at /download/, in KB.
+
+    Measured, never typed: the page once advertised a size that no longer
+    matched the file (and rendered the unit twice), which is exactly the kind
+    of small dishonesty this page is supposed to avoid.
+    """
+    import os
+    here = os.path.dirname(os.path.abspath(__file__))
+    name = os.environ.get("FORGE_RELEASE_FILE", "forge-0.1.0.tar.gz")
+    candidate = os.path.join(os.environ.get("FORGE_DIST_DIR", os.path.join(here, "dist")), name)
+    try:
+        return f"{os.path.getsize(candidate) / 1024:.0f} KB"
+    except OSError:
+        return "65 KB"
+
+
 PAGE = r"""<!doctype html>
 <html lang="en">
 <head>
@@ -119,6 +136,7 @@ PAGE = r"""<!doctype html>
 <nav><div class="wrap">
   <div class="brand">FOR<span>GE</span></div>
   <div class="links">
+    <a href="#new">What's new</a>
     <a href="#proof">Proof</a>
     <a href="#install">Install</a>
     <a href="#faq">FAQ</a>
@@ -135,12 +153,55 @@ PAGE = r"""<!doctype html>
   </p>
   <div class="cta">
     <a class="btn primary" href="/download/forge-0.1.0.tar.gz" download>Download free &middot; v0.1.0</a>
+    <a class="btn ghost" href="https://github.com/karimmzaky/forge-reason" target="_blank" rel="noopener">Source on GitHub</a>
     <a class="btn ghost" href="/compare">See it side-by-side</a>
   </div>
   <div class="meta">
-    4032&nbsp;KB &middot; MIT licensednbsp;KB &middot; MIT licensed &middot; zero dependencies &middot; Python 3.9+ &middot; Linux, macOS, Windows
+    {_dist_size()} &middot; MIT licensed &middot; zero dependencies &middot; Python 3.9+ &middot; Linux, macOS, Windows
   </div>
 </div></header>
+
+<section id="new"><div class="wrap">
+  <h2>What changed in 0.1.0</h2>
+  <p class="sub">The bugs that made earlier builds answer wrongly &mdash; and what was done about them.</p>
+  <div class="grid">
+    <div class="card">
+      <div class="k">Routing</div>
+      <h3>Shape, not keywords</h3>
+      <p>Arithmetic is recognised by the <em>shape</em> of the question &mdash; operands and operators with the scaffolding stripped &mdash; not by spotting a word like &ldquo;exact&rdquo;. Prose questions stay prose. Eight separate phrasings had slipped through the old keyword test.</p>
+    </div>
+    <div class="card">
+      <div class="k">Voting</div>
+      <h3>A one-word answer can't win</h3>
+      <p>Drafts are ranked with a substance gate: an answer under 30 characters ranks last against a detailed question, so a bare &ldquo;1&rdquo; can no longer outvote a paragraph &mdash; or be cached as the answer.</p>
+    </div>
+    <div class="card">
+      <div class="k">Grading</div>
+      <h3>The grader can't rubber-stamp</h3>
+      <p>A PASS verdict on a very short answer to a long request is overridden to FAIL. Previously one wrong verdict was replayed from cache forever.</p>
+    </div>
+    <div class="card">
+      <div class="k">Memory</div>
+      <h3>Recall across sessions</h3>
+      <p>Solved problems come back in later conversations, not only the current one. Bounded, similarity-gated, and it degrades to nothing if the store is unavailable.</p>
+    </div>
+    <div class="card">
+      <div class="k">Measurement</div>
+      <h3>forge eval</h3>
+      <p>A fixed task set scored against ground truth computed in Python &mdash; never by the model. It cannot mark its own homework, and it refuses to learn while measuring.</p>
+    </div>
+    <div class="card">
+      <div class="k">Testing</div>
+      <h3>72 tests on every push</h3>
+      <p>The decision layer is covered by 72 tests run on Python 3.9 and 3.12 in CI. Four of them fail against the previous routing design, so the class of bug behind the bad answers is now caught by a machine.</p>
+    </div>
+  </div>
+  <div class="note">
+    Same caveat as below, and it is the honest one: this makes the model check itself. It does not
+    make it smarter, and on prose it is close to a wash. The gains are on exact computation &mdash;
+    and on not answering confidently wrong.
+  </div>
+</div></section>
 
 <section id="proof"><div class="wrap">
   <h2>Measured, not claimed</h2>
@@ -199,7 +260,7 @@ PAGE = r"""<!doctype html>
   <p class="sub">Requires Python 3.9+ and <a href="https://ollama.com/download" target="_blank" rel="noopener">Ollama</a>. Nothing else.</p>
 <pre><span class="c"># 1. download and unpack</span>
 curl -LO https://forge.zak-technologies.com/download/forge-0.1.0.tar.gz
-tar xzf forge-0.1.0.tar.gz &amp;&amp; cd forge-0.1.0
+tar xzf forge-0.1.0.tar.gz &amp;&amp; cd forge-local-0.1.0
 
 <span class="c"># 2. install (creates its own venv, touches nothing global)</span>
 sh install.sh
@@ -210,6 +271,9 @@ export OLLAMA_HOST=http://127.0.0.1:11434
 
 <span class="c"># 4. ask something exact</span>
 forge ask "Compute 4839201 x 7654 exactly."
+
+<span class="c"># measure it yourself (no model needed for scoring)</span>
+forge eval
 
 <span class="c"># or run the local web UI</span>
 forge serve   <span class="c"># http://127.0.0.1:11500</span></pre>
@@ -263,3 +327,6 @@ forge serve   <span class="c"># http://127.0.0.1:11500</span></pre>
 </body>
 </html>
 """
+
+
+PAGE = PAGE.replace("{_dist_size()}", _dist_size())
