@@ -8,7 +8,7 @@ repair pass that fires too eagerly invents tool calls that were never made.
 
 import json
 
-from forge.toolrepair import extract, repair
+from forge.toolrepair import StreamRepair, extract, repair
 
 XML = (
     "I'll check your workspace files to determine which VPS is production.\n\n"
@@ -87,3 +87,38 @@ def test_refuses_calls_without_parameters():
 def test_repair_is_inert_without_content():
     payload = {"choices": [{"message": {"role": "assistant", "content": None}}]}
     assert repair(payload, offered_tools=True) == payload
+
+
+def test_stream_holds_back_and_never_leaks_markup():
+    r = StreamRepair()
+    text = "I'll look it up.\n\n<function=exec>\n<parameter=command>\ngrep -n vps-a AGENTS.md\n</parameter>\n</function>"
+    out = "".join(r.feed(ch) for ch in text)
+    assert "<function" not in out
+    assert out.startswith("I'll look it up.")
+    calls = r.calls()
+    assert len(calls) == 1
+    assert json.loads(calls[0]["function"]["arguments"])["command"].startswith("grep -n")
+
+
+def test_stream_plain_prose_comes_through_intact():
+    r = StreamRepair()
+    text = "The answer is 42 and there is nothing else."
+    out = "".join(r.feed(ch) for ch in text) + r.tail()
+    assert out == text, "no bytes lost, none duplicated"
+    assert r.calls() == []
+    assert r.markup is False
+
+
+def test_stream_split_marker_across_chunks_is_still_caught():
+    # Upstream chunks can split the tag; the hold-back must catch it anyway.
+    r = StreamRepair()
+    parts = ["Hello there\n\n<fun", "ction=exec>\n<parameter=command>\nls\n</parameter>\n</function>"]
+    out = "".join(r.feed(p) for p in parts)
+    assert "<fun" not in out
+    assert r.markup and len(r.calls()) == 1
+
+
+def test_stream_body_is_imported_where_needed():
+    import inspect
+    from forge import toolrepair
+    assert hasattr(toolrepair, "StreamRepair")

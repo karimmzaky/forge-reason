@@ -132,3 +132,69 @@ def repair(payload: dict, offered_tools: bool) -> dict:
         return out
     except Exception:
         return payload
+
+
+class StreamRepair:
+    """Same repair, for server-sent events: tool calls written as text.
+
+    A streamed answer cannot be edited after it is sent, so the choice is made
+    while reading it. Content is forwarded a little behind the upstream so a
+    ``<function=...>`` boundary is never split across two flushes:
+
+      * normal prose streams with a 9-character tail held back
+      * the moment ``<function`` appears the withheld tail is dropped, nothing
+        further is forwarded as text, and the completed text is parsed at the
+        end into a real ``tool_calls`` delta
+
+    Without this the streaming client -- OpenClaw agents stream -- receives the
+    defect exactly as before while the non-streaming test looks healthy.
+    """
+
+    HOLD = 9  # len("<function")
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._all = ""
+        self.markup = False
+        self._flushed = ""
+
+    def feed(self, piece: str) -> str:
+        """Return text safe to forward now. Empty while repair may be needed."""
+        if not piece:
+            return ""
+        self._all += piece
+        if self.markup:
+            return ""
+        if "<function" in self._all:
+            # Defect confirmed. Whatever was still held is markup, not prose.
+            self.markup = True
+            self._buf = ""
+            return ""
+        self._buf += piece
+        if len(self._buf) <= self.HOLD:
+            return ""
+        out = self._buf[: -self.HOLD]
+        self._buf = self._buf[-self.HOLD :]
+        self._flushed += out
+        return out
+
+    def tail(self) -> str:
+        """Text still held back when the stream ended without markup."""
+        if self.markup:
+            return ""
+        out = self._buf
+        self._buf = ""
+        self._flushed += out
+        return out
+
+    def calls(self) -> list[dict]:
+        """Parsed tool calls, or [] if this stream was ordinary prose."""
+        if not self.markup:
+            return []
+        return extract(self._all)
+
+    def lead_text(self) -> str:
+        """The prose already forwarded, with any markup that leaked removed."""
+        if not self.markup:
+            return self._flushed
+        return _TAG_RE.sub("", self._flushed).strip()

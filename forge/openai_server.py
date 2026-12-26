@@ -921,31 +921,103 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             collected = []
+            # A streamed answer cannot be edited after it is sent, so a text-form
+            # tool call has to be caught while reading. Same repair as the
+            # non-stream path -- without this the streaming client (OpenClaw
+            # agents stream) sees the defect untouched while the non-stream test
+            # looks healthy. Confirmed: streaming this exact question reproduced
+            # it at 0 tool-call deltas.
+            offered = bool(body.get("tools") or body.get("functions"))
+            rep = tool_repair.StreamRepair() if offered else None
+            pending_finish = None
+            last_obj = {}
+            native_calls = False
+
+            def _emit(obj):
+                try:
+                    self.wfile.write(
+                        b"data: " + json.dumps(obj).encode("utf-8") + b"\n\n"
+                    )
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def _chunk(obj, delta, finish=None):
+                return {
+                    "id": obj.get("id", "chatcmpl-stream"),
+                    "object": obj.get("object", "chat.completion.chunk"),
+                    "created": obj.get("created", 0),
+                    "model": obj.get("model", MODEL_ID),
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+                }
+
             try:
                 while True:
                     line = resp.readline()
                     if not line:
                         break
-                    self.wfile.write(line)
-                    self.wfile.flush()
-                    # Accumulate text so a streamed turn is still memorable.
-                    if line.startswith(b"data: "):
-                        chunk = line[6:].strip()
-                        if chunk and chunk != b"[DONE]":
-                            try:
-                                obj = json.loads(chunk)
-                                delta = (obj.get("choices") or [{}])[0].get("delta") or {}
-                                piece = delta.get("content")
-                                if piece:
-                                    collected.append(piece)
-                            except Exception:
-                                pass
+                    if not line.startswith(b"data: "):
+                        continue  # upstream keep-alives/blank lines; we frame our own
+                    payload_line = line[6:].strip()
+                    if not payload_line or payload_line == b"[DONE]":
+                        continue
+                    try:
+                        obj = json.loads(payload_line)
+                    except Exception:
+                        continue
+                    last_obj = obj
+                    ch = (obj.get("choices") or [{}])[0]
+                    delta = ch.get("delta") or {}
+                    fr = ch.get("finish_reason")
+                    piece = delta.get("content") or ""
+                    if piece:
+                        collected.append(piece)
+                    if rep is not None and piece:
+                        safe = rep.feed(piece)
+                        if safe:
+                            _emit(_chunk(obj, {"content": safe}))
+                        continue
+                    if fr:
+                        pending_finish = obj
+                        continue
+                    if rep is not None and delta.get("tool_calls"):
+                        native_calls = True
+                        _emit(obj)  # already structured; nothing to repair
+                        continue
+                    if rep is not None:
+                        if delta.get("role"):
+                            _emit(_chunk(obj, {"role": delta["role"]}))
+                        continue
+                    _emit(obj)
             except (BrokenPipeError, ConnectionResetError):
                 pass
             finally:
                 try:
                     resp.close()
                 except Exception:
+                    pass
+                if rep is not None and rep.markup and not native_calls:
+                    calls = rep.calls()
+                    if calls:
+                        _emit(_chunk(last_obj, {"tool_calls": calls}))
+                        _emit(_chunk(last_obj, {}, finish="tool_calls"))
+                        pending_finish = None
+                    else:
+                        # Could not parse a usable call. Fall back to showing the
+                        # raw text rather than swallowing the reply.
+                        raw_text = "".join(collected)
+                        if raw_text:
+                            _emit(_chunk(last_obj, {"content": raw_text}))
+                elif rep is not None:
+                    tail = rep.tail()
+                    if tail:
+                        _emit(_chunk(last_obj, {"content": tail}))
+                if pending_finish is not None:
+                    _emit(pending_finish)
+                try:
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
                     pass
                 if collected:
                     try:
