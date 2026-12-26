@@ -32,6 +32,7 @@ import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__
+from . import context as workspace_context
 from .webui import PAGE as WEBUI_PAGE
 from .compare_webui import PAGE as COMPARE_PAGE
 from .landing import PAGE as LANDING_PAGE
@@ -859,14 +860,27 @@ class Handler(BaseHTTPRequestHandler):
         """
         fwd = dict(body)
         fwd["model"] = os.environ.get("FORGE_UPSTREAM_MODEL") or UPSTREAM_MODEL
+        # Give the model a picture of where it is running before anything else.
+        # Without this it answers "I don't have access" to requests it could
+        # actually carry out -- it was never told it has tools or a workspace.
+        # Applied only here, in passthrough: the harness collapses context into
+        # a single prompt and cannot emit tool_calls, so it would be wasted.
+        # Inert unless FORGE_CONTEXT_DIR is set.
+        if workspace_context.enabled():
+            fwd = workspace_context.inject(fwd)
+        # Snapshot before recall so a recall failure can fall back without also
+        # dropping the workspace context injected above.
+        base_fwd = fwd
         # Inject recalled episodes. Best-effort: on any failure the request is
         # forwarded byte-identical to what the client sent.
         if os.environ.get("FORGE_RECALL", "1") not in ("0", "false", "False", ""):
             try:
                 fwd = apply_recall(fwd)
             except Exception:
-                fwd = dict(body)
-                fwd["model"] = os.environ.get("FORGE_UPSTREAM_MODEL") or UPSTREAM_MODEL
+                # Rebuild from the pre-recall body rather than the client's raw
+                # one, so a recall failure does not also discard workspace
+                # context.
+                fwd = base_fwd
         # Keep the upstream model resident. Clients never send keep_alive, and the
         # Mac's ollama default (10m) would evict the 30B between calls, making
         # every cold public request pay a ~57s reload. FORGE_KEEP_ALIVE overrides.
