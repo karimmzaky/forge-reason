@@ -33,6 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__
 from . import context as workspace_context
+from . import toolrepair as tool_repair
 from .webui import PAGE as WEBUI_PAGE
 from .compare_webui import PAGE as COMPARE_PAGE
 from .landing import PAGE as LANDING_PAGE
@@ -959,6 +960,19 @@ class Handler(BaseHTTPRequestHandler):
             raw = resp.read()
         finally:
             resp.close()
+
+        # Promote tool calls that the model wrote into the text body instead of
+        # returning as structure. Left alone, the client sees a plan-shaped
+        # paragraph, executes nothing, and the turn dies silently. Gated on the
+        # request having offered tools, so prose about a function is untouched.
+        if body.get("tools") or body.get("functions"):
+            try:
+                parsed_for_repair = json.loads(raw)
+                fixed = tool_repair.repair(parsed_for_repair, offered_tools=True)
+                if fixed is not parsed_for_repair:
+                    raw = json.dumps(fixed).encode("utf-8")
+            except Exception:
+                pass
 
         # Relay as-is; patching the JSON risks losing tool_calls or usage detail.
         self.send_response(200)
